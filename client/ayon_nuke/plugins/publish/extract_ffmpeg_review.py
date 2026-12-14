@@ -111,11 +111,12 @@ class ExtractFFmpegReview(
     # Runs in extract phase so the appended representation passes through
     # IntegrateAsset (at IntegratorOrder + 0.0) and lands in the AYON DB.
     order = pyblish.api.ExtractorOrder + 0.49
-    # Prerenders never get review media (there's no review toggle on the
-    # Quick PreWrite node), so exclude "prerender" here -- gating on the
-    # review flag isn't enough because prerender bakes review=True at
-    # creation and this plugin defaults a missing flag to True.
-    families = ["render"]
+    # Precomps (prerender) too: Hornet Write precomp nodes have their own
+    # Generate Review Media toggle, which quick_publish writes into
+    # creator_attributes["review"] (False when the node has no toggle), so
+    # the review gate in process() decides. AYON profile product_types
+    # filters still apply.
+    families = ["render", "prerender"]
     hosts = ["nuke"]
     targets = ["local", "farm"]
     settings_category = "nuke"

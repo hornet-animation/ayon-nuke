@@ -139,6 +139,9 @@ _QW_DEFAULTS = {
     # substring); "" shows every group. No match -> the full list.
     "deadlineGroupFilter": "nuke",
     "generate_review_media": True,
+    # Same toggle for precomp (prerender) nodes; separate so precomps can stay
+    # off by default -- every publish with it on runs the ffmpeg profiles.
+    "prerender_generate_review_media": False,
     "burnin": False,
     "publish_on_farm": False,
     # EXR compression applied to the interior Write whenever file_type becomes
@@ -1588,40 +1591,45 @@ def embedOptions():
 
     group.addKnob(publish_on_farm_checkbox)
 
-    # Review options only make sense for non-prerender nodes.
-    if not is_prerender:
-        generate_review_checkbox = nuke.Boolean_Knob(
-            "generate_review_media", "Generate Review Media"
-        )
-        generate_review_checkbox.setValue(bool(_d["generate_review_media"]))
-        generate_review_checkbox.setTooltip(
-            "Generate review media (mp4/mov) for the rendered sequence. "
-            "Unchecked skips ExtractFFmpegReview entirely."
-        )
-        generate_review_checkbox.setFlag(nuke.STARTLINE)
+    # Review options: renders and precomps (prerender) alike. Precomps take
+    # their own default so ffmpeg only runs on them when wanted.
+    review_default = _d.get(
+        "prerender_generate_review_media" if is_prerender
+        else "generate_review_media",
+        False if is_prerender else True,
+    )
+    generate_review_checkbox = nuke.Boolean_Knob(
+        "generate_review_media", "Generate Review Media"
+    )
+    generate_review_checkbox.setValue(bool(review_default))
+    generate_review_checkbox.setTooltip(
+        "Generate review media (mp4/mov) for the rendered sequence. "
+        "Unchecked skips ExtractFFmpegReview entirely."
+    )
+    generate_review_checkbox.setFlag(nuke.STARTLINE)
 
-        burnin_checkbox = nuke.Boolean_Knob("burnin", "Apply burnins to Review")
-        burnin_checkbox.setValue(bool(_d["burnin"]))
-        burnin_checkbox.setTooltip(
-            "Add burnin information (timecode, frame numbers, etc.) to "
-            "review media. Unchecked disables burnins."
-        )
-        burnin_checkbox.setFlag(nuke.STARTLINE)
+    burnin_checkbox = nuke.Boolean_Knob("burnin", "Apply burnins to Review")
+    burnin_checkbox.setValue(bool(_d["burnin"]))
+    burnin_checkbox.setTooltip(
+        "Add burnin information (timecode, frame numbers, etc.) to "
+        "review media. Unchecked disables burnins."
+    )
+    burnin_checkbox.setFlag(nuke.STARTLINE)
 
-        group.addKnob(generate_review_checkbox)
-        group.addKnob(burnin_checkbox)
+    group.addKnob(generate_review_checkbox)
+    group.addKnob(burnin_checkbox)
 
-        # What the review media will be, from the AYON web UI settings.
-        review_cs = nuke.Text_Knob("review_colorspace", "Review media", "")
-        review_cs.setTooltip(
-            "From AYON project settings > nuke > publish > "
-            "ExtractFFmpegReview: one line per review profile that matches "
-            "this node -- input colorspace -> output OCIO colorspace "
-            "(delivery tagging, codec)."
-        )
-        review_cs.setFlag(nuke.STARTLINE)
-        group.addKnob(review_cs)
-        update_review_colorspace_display(group)
+    # What the review media will be, from the AYON web UI settings.
+    review_cs = nuke.Text_Knob("review_colorspace", "Review media", "")
+    review_cs.setTooltip(
+        "From AYON project settings > nuke > publish > "
+        "ExtractFFmpegReview: one line per review profile that matches "
+        "this node -- input colorspace -> output OCIO colorspace "
+        "(delivery tagging, codec)."
+    )
+    review_cs.setFlag(nuke.STARTLINE)
+    group.addKnob(review_cs)
+    update_review_colorspace_display(group)
 
     # Spacer between the publish options and the action buttons.
     publish_buttons_gap = nuke.Text_Knob("publish_buttons_gap", " ", " ")
@@ -2014,8 +2022,8 @@ class PublishSettingsDialog(_PanelBase):
             self.addKnob(self.first)
             self.addKnob(self.last)
 
-        # Only offer the toggles the node actually has (prerenders have no
-        # review/burnin options).
+        # Only offer the toggles the node actually has (old nodes may lack
+        # some).
         self._toggles = {}
         for knob_name, label in (
             ("generate_review_media", "Generate Review Media"),
