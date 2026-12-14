@@ -7,6 +7,7 @@ import subprocess
 import requests
 from pathlib import Path
 from datetime import datetime
+import time
 
 import script_sanitize
 
@@ -241,12 +242,23 @@ def deadlineNetworkSubmit(*, dev=False, batch=None, silent=False, node=None, ove
     if node is None:
         raise Exception("Node provided to submitter None")
 
+    # Per-step timings, printed as one line at the end: large scripts were
+    # slow to submit, and this shows which step it is on the real script.
+    t_start = time.perf_counter()
+    timings = []
+
+    def _lap(label, _last=[t_start]):
+        now = time.perf_counter()
+        timings.append("{} {:.2f}s".format(label, now - _last[0]))
+        _last[0] = now
+
     # allow_local_reads: the artist chose "Submit Anyway" at the local-drive
     # prompt. Every other path (batch tool, views) still hard-fails.
     if allow_local_reads:
         print("deadlineNetworkSubmit: local-drive Read check overridden by user")
     else:
         _assert_no_local_reads(node)
+    _lap("read check")
 
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
     temp_script_path = "{path}/submission/{name}_{time}.nk".format(
@@ -259,6 +271,7 @@ def deadlineNetworkSubmit(*, dev=False, batch=None, silent=False, node=None, ove
     if overrides:
         knob_values.update(overrides)
     body = build_request(knob_values, temp_script_path, node)
+    _lap("build request")
 
     if batch is not None:
         body["JobInfo"]["BatchName"] = batch
@@ -275,6 +288,7 @@ def deadlineNetworkSubmit(*, dev=False, batch=None, silent=False, node=None, ove
     save_script_with_render(
         Path(file_path)
     )  # ticket HPIPE-702 back up script with render
+    _lap("backup script")
 
     # Create nuke script that render node will access
     if not os.path.exists(
@@ -284,6 +298,7 @@ def deadlineNetworkSubmit(*, dev=False, batch=None, silent=False, node=None, ove
     print(f"temp_script_path: {temp_script_path}")
     # Only what this node needs (mode-dependent; never blocks the submit).
     script_sanitize.save_render_script(node, temp_script_path)
+    _lap("farm script")
 
     deadline_url = get_deadline_url()
 
@@ -293,6 +308,9 @@ def deadlineNetworkSubmit(*, dev=False, batch=None, silent=False, node=None, ove
         raise Exception("failed to import requests")
 
     response = requests.post(deadline_url, json=body, timeout=10)
+    _lap("post")
+    print("deadlineNetworkSubmit timings: {} | total {:.2f}s".format(
+        ", ".join(timings), time.perf_counter() - t_start))
 
     if not response.ok:
         nuke.alert("Failed to submit to Deadline: {}".format(response.text))
