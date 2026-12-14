@@ -213,7 +213,8 @@ def getNodeSubmissionInfo(node):
     return knob_values
 
 
-def deadlineNetworkSubmit(*, dev=False, batch=None, silent=False, node=None, overrides=None):
+def deadlineNetworkSubmit(*, dev=False, batch=None, silent=False, node=None, overrides=None,
+                          allow_local_reads=False):
     """Submit a Hornet Write group's render to Deadline over the web API.
 
     Saves a timestamped copy of the script to the submission folder, gathers
@@ -240,7 +241,12 @@ def deadlineNetworkSubmit(*, dev=False, batch=None, silent=False, node=None, ove
     if node is None:
         raise Exception("Node provided to submitter None")
 
-    _assert_no_local_reads(node)
+    # allow_local_reads: the artist chose "Submit Anyway" at the local-drive
+    # prompt. Every other path (batch tool, views) still hard-fails.
+    if allow_local_reads:
+        print("deadlineNetworkSubmit: local-drive Read check overridden by user")
+    else:
+        _assert_no_local_reads(node)
 
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
     temp_script_path = "{path}/submission/{name}_{time}.nk".format(

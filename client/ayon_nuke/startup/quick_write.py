@@ -121,6 +121,9 @@ _QW_DEFAULTS = {
     # proxy) path lives on one of these blocks farm submission outright.
     # Comma/space separated letters; "" disables the check.
     "forbidden_read_drives": "C",
+    # Where "Ingest" copies Reads found on a forbidden drive at submit time;
+    # {workdir} = the shot's AYON work dir (the saved script's dir if unset).
+    "local_read_ingest_dir": "{workdir}/ingest",
     # Farm copy of the script: "off" = full copy as before, "reads" = full
     # copy minus Read nodes nothing depends on, "log" = full copy plus a
     # report of what "on" would strip, "on" = only the nodes upstream of the
@@ -409,11 +412,12 @@ def _local_read_nodes(drives=None, start=None):
 
 
 def _confirm_no_local_reads(node):
-    """Farm-submit gate: refuse when any Read points at a local drive.
+    """Farm-submit gate for Reads on a local drive the farm cannot see.
 
-    The farm cannot see C:, so such a job fails on every task. Lists the
-    offending nodes, selects them in the DAG for easy fixing, and returns
-    False. Local renders are unaffected (checked only on the farm path).
+    Selects the offenders in the DAG and asks: Ingest & Submit (copy their
+    frames to the network and repoint the Reads), Submit Anyway, or Cancel.
+    Returns True (clear / ingested), "override" (Submit Anyway) or False.
+    Local renders are unaffected (checked only on the farm path).
     """
     offenders = _local_read_nodes(start=node)
     if not offenders:
@@ -429,14 +433,180 @@ def _confirm_no_local_reads(node):
             read.setSelected(True)
     except Exception:
         pass
-    nuke.message(
-        "Cannot submit '{}': {} Read node(s) reference a local drive ({}) "
-        "that the farm cannot see.\n\n{}\n\nThey are now selected in the "
-        "node graph. Repath them to the network and submit again.".format(
-            node.name(), len(offenders), drives, lines
+
+    dest = _ingest_dir()
+    choice = _prompt_local_reads(node, len(offenders), drives, lines, dest)
+    if choice == "override":
+        log.warning(
+            f"Submitting '{node.name()}' with {len(offenders)} Read(s) on a "
+            f"local drive -- user override"
+        )
+        return "override"
+    if choice != "ingest":
+        return False
+
+    failed = ingest_local_reads([r for r, _ in offenders], dest)
+    if failed:
+        nuke.message(
+            "Ingest finished, but some Reads could not be moved off the "
+            "local drive -- nothing was submitted:\n\n{}".format(
+                "\n".join("  {}  ({})".format(n, why) for n, why in failed)
+            )
+        )
+        return False
+    remaining = _local_read_nodes(start=node)
+    if remaining:
+        nuke.message(
+            "These Reads still point at a local drive -- nothing was "
+            "submitted:\n\n{}".format(
+                "\n".join("  {}  ->  {}".format(r.fullName(), p) for r, p in remaining)
+            )
+        )
+        return False
+    return True
+
+
+def _ingest_dir():
+    """Network folder that local Reads are copied into on "Ingest"."""
+    try:
+        tmpl = str(
+            get_quick_write_defaults().get("local_read_ingest_dir")
+            or "{workdir}/ingest"
+        )
+    except Exception:
+        tmpl = "{workdir}/ingest"
+    # Saved script's dir first (AYON_WORKDIR goes stale across shots).
+    work = (_current_work_dir() or "").replace("\\", "/").rstrip("/")
+    try:
+        return tmpl.format(workdir=work).replace("\\", "/").rstrip("/")
+    except Exception:
+        return work + "/ingest"
+
+
+def _prompt_local_reads(node, count, drives, lines, dest):
+    """Three-way choice for Reads on a local drive at farm submit.
+    Returns "ingest", "override" or "cancel"."""
+    QtWidgets = None
+    try:
+        from qtpy import QtWidgets
+    except ImportError:
+        pass
+    if QtWidgets is None or QtWidgets.QApplication.instance() is None:
+        return "cancel"
+    box = QtWidgets.QMessageBox()
+    box.setWindowTitle("Reads on a local drive")
+    box.setIcon(QtWidgets.QMessageBox.Warning)
+    box.setText(
+        "'{}': {} Read node(s) reference a local drive ({}) that the farm "
+        "cannot see. They are selected in the node graph.".format(
+            node.name(), count, drives
         )
     )
-    return False
+    box.setInformativeText(
+        "{}\n\nIngest copies their frames to:\n    {}\nand switches the "
+        "Reads to the copies, then submits.\n\nSubmit Anyway sends the job "
+        "as-is -- it will fail on any worker that can't see the drive.".format(
+            lines, dest
+        )
+    )
+    ingest_btn = box.addButton("Ingest && Submit", QtWidgets.QMessageBox.AcceptRole)
+    override_btn = box.addButton("Submit Anyway", QtWidgets.QMessageBox.DestructiveRole)
+    cancel_btn = box.addButton("Cancel", QtWidgets.QMessageBox.RejectRole)
+    box.setDefaultButton(ingest_btn)
+    getattr(box, "exec_", box.exec)()
+    clicked = box.clickedButton()
+    if clicked is ingest_btn:
+        return "ingest"
+    if clicked is override_btn:
+        return "override"
+    return "cancel"
+
+
+def _source_files(path):
+    """Files on disk for a Read path: every frame of a %0Nd / #### sequence,
+    or the single file. None when the path uses TCL (can't resolve safely)."""
+    import glob
+
+    if not path or "[" in path:
+        return None
+    p = path.replace("\\", "/")
+    if re.search(r"%0?\d*d|#+", p):
+        return sorted(glob.glob(re.sub(r"%0?\d*d|#+", "*", p)))
+    return [p] if os.path.isfile(p) else []
+
+
+def ingest_local_reads(reads, dest_root):
+    """Copy each Read's file/proxy sequence that sits on a forbidden drive into
+    dest_root/<source folder name>/ and repoint the knob at the copy (frame
+    pattern kept). Plain Reads, not AYON loads. Returns [(node, reason)] for
+    anything that could not be ingested. One undo step; cancellable."""
+    import ntpath
+    import shutil
+
+    drives = _forbidden_read_drives()
+    jobs = []      # (read, knob, new_path, [(src, dst)])
+    failed = []
+    for read in reads:
+        for knob_name in ("file", "proxy"):
+            knob = read.knob(knob_name)
+            raw = (knob.value() or "") if knob is not None else ""
+            drive, _ = ntpath.splitdrive(raw.strip())
+            if not (len(drive) == 2 and drive[0].upper() in drives):
+                continue
+            files = _source_files(raw)
+            if files is None:
+                failed.append((read.fullName(), knob_name + " path uses TCL"))
+                continue
+            if not files:
+                failed.append((read.fullName(), "no files found for " + raw))
+                continue
+            src_dir = os.path.dirname(raw.replace("\\", "/"))
+            dst_dir = "{}/{}".format(dest_root, os.path.basename(src_dir) or "read")
+            new_path = "{}/{}".format(dst_dir, os.path.basename(raw.replace("\\", "/")))
+            pairs = [(f, "{}/{}".format(dst_dir, os.path.basename(f))) for f in files]
+            jobs.append((read, knob, new_path, pairs))
+
+    total = sum(len(p) for *_, p in jobs)
+    if not total:
+        return failed
+    task = nuke.ProgressTask("Ingesting local Reads")
+    done = 0
+    copied_jobs = []
+    try:
+        for read, knob, new_path, pairs in jobs:
+            ok = True
+            for src, dst in pairs:
+                if task.isCancelled():
+                    failed.append((read.fullName(), "cancelled"))
+                    raise StopIteration
+                task.setMessage(os.path.basename(src))
+                task.setProgress(int(100 * done / total))
+                try:
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    if not (os.path.isfile(dst) and os.path.getsize(dst) == os.path.getsize(src)):
+                        shutil.copy2(src, dst)
+                except Exception as exc:
+                    failed.append((read.fullName(), "copy failed: {}".format(exc)))
+                    ok = False
+                    break
+                done += 1
+            if ok:
+                copied_jobs.append((read, knob, new_path))
+    except StopIteration:
+        pass
+    finally:
+        del task
+
+    if copied_jobs:
+        undo = nuke.Undo()
+        undo.begin("Ingest local Reads")
+        try:
+            for read, knob, new_path in copied_jobs:
+                knob.setValue(new_path)
+                log.info(f"Ingested {read.fullName()} {knob.name()} -> {new_path}")
+        finally:
+            undo.end()
+    return failed
 
 
 # ---------------------------------------------------------------------------
@@ -1493,9 +1663,11 @@ def embedOptions():
     version_display.setFlag(nuke.STARTLINE)
     group.addKnob(version_display)
 
-    # --- Info tab -----------------------------------------------------------
-    # Everything added after this Tab_Knob lands on the Info tab.
-    group.addKnob(nuke.Tab_Knob("info_tab", "Info"))
+    # --- Info section -------------------------------------------------------
+    # A collapsed group at the bottom of the main tab rather than its own tab:
+    # Nuke focuses the tab holding the last-added knob, so a separate Info tab
+    # made every node creation / file_type rebuild jump to it.
+    group.addKnob(nuke.Tab_Knob("info_tab", "Info", nuke.TABBEGINCLOSEDGROUP))
 
     # Non-editable publish-version int: persists in the script and can be
     # referenced by expressions (the DAG label reads it); refreshed from the
@@ -1529,6 +1701,7 @@ def embedOptions():
         "to copy it to the clipboard."
     )
     group.addKnob(show_instance_button)
+    group.addKnob(nuke.Tab_Knob("info_tab_end", None, nuke.TABENDGROUP))
 
     # views is left at the Write's own default rather than forced to the
     # first view in the script.
@@ -2093,22 +2266,28 @@ def render_or_submit(node, local=False):
         # clamp can't clobber them and nothing persists past this submit.
         # Farm workers cannot see local drives; refuse rather than submit a
         # job that fails on every task.
-        if not _confirm_no_local_reads(node):
+        local_reads = _confirm_no_local_reads(node)
+        if local_reads is False:
             print("Submission cancelled: Read node(s) on a local drive")
             return
+        allow_local = local_reads == "override"
         skip = node.knob("skip_popup")
         if skip is not None and skip.value():
             # No popup -> the timeout still applies, from the TOML default.
             deadlineNetworkSubmit(
                 node=node,
                 overrides={"deadlineTaskTimeout": _default_task_timeout()},
+                allow_local_reads=allow_local,
             )
             return
         dialog = SubmitSettingsDialog(node)
         if not dialog.showModalDialog():
             print(f"Submission cancelled by user on '{node.name()}'")
             return
-        deadlineNetworkSubmit(node=node, overrides=dialog.overrides())
+        deadlineNetworkSubmit(
+            node=node, overrides=dialog.overrides(),
+            allow_local_reads=allow_local,
+        )
 
 
 def update_ovs_write_version(node):
@@ -2462,16 +2641,21 @@ def get_latest_publish_version(node):
 
 
 def _update_publish_header_version(node):
-    """Sync the teal 'current publish' readout in the Publish header text to
-    the 'publish_version' int (which lives on the Info tab)."""
+    """Sync the 'most recent publish' readout in the Publish header text to
+    the 'publish_version' int (which lives in the Info section): teal vNNN,
+    or grey NONE when nothing has been published yet."""
     header = node.knob("publish_header")
     version_knob = node.knob("publish_version")
     if header is None or version_knob is None:
         return
-    header.setValue(
-        "<b>Publish</b>&nbsp;&nbsp;&nbsp;<font color='#3fb8b0'>"
-        "current publish v{:03d}</font>".format(int(version_knob.value()))
-    )
+    version = int(version_knob.value())
+    if version > 0:
+        readout = "<font color='#3fb8b0'>most recent publish v{:03d}</font>".format(
+            version
+        )
+    else:
+        readout = "<font color='#808080'>most recent publish NONE</font>"
+    header.setValue("<b>Publish</b>&nbsp;&nbsp;&nbsp;" + readout)
 
 
 def refresh_latest_publish_display(node):
